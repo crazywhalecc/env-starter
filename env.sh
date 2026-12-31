@@ -1,7 +1,7 @@
 #!/bin/bash
 
 tmp_dir="/tmp" # 临时目录
-tools_url="http://env.crazywhale.cn" # 工具的源仓库地址
+tools_url="https://api.zhamao.xin/tools" # 工具的源仓库地址
 unix_s=$(uname -s)
 initial_download_cmdline="curl"
 unix_release=$(
@@ -264,45 +264,206 @@ function linux_switch_package() {
     esac
 }
 
+function ensure_omz_plugins() {
+    local zshrc="$1"
+    local desired="$2"
+    local marker="${zshrc}.env_starter_tmp"
+    local found=0
+    local in_plugins=0
+    local seen=""
+    local line items prefix suffix p item
+    local re_open='^[[:space:]]*plugins=\('
+    local re_single='^([[:space:]]*plugins=\()([^)]*)(\).*)$'
+    local re_close='^[[:space:]]*\)'
+    : > "$marker"
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "$found" -eq 0 ] && [[ "$line" =~ $re_open ]]; then
+            found=1
+            if [[ "$line" =~ $re_single ]]; then
+                prefix="${BASH_REMATCH[1]}"
+                items="${BASH_REMATCH[2]}"
+                suffix="${BASH_REMATCH[3]}"
+                for p in $desired; do
+                    if [[ " $items " != *" $p "* ]]; then
+                        items="${items:+$items }$p"
+                    fi
+                done
+                items="${items#"${items%%[![:space:]]*}"}"
+                printf '%s%s%s\n' "$prefix" "$items" "$suffix" >> "$marker"
+            else
+                printf '%s\n' "$line" >> "$marker"
+                in_plugins=1
+                seen=""
+            fi
+            continue
+        fi
+        if [ "$in_plugins" -eq 1 ]; then
+            if [[ "$line" =~ $re_close ]]; then
+                for p in $desired; do
+                    if [[ " $seen " != *" $p "* ]]; then
+                        printf '    %s\n' "$p" >> "$marker"
+                    fi
+                done
+                in_plugins=0
+            else
+                for item in $line; do
+                    case "$item" in
+                        \#*) break ;;
+                        *) seen="$seen $item" ;;
+                    esac
+                done
+            fi
+            printf '%s\n' "$line" >> "$marker"
+            continue
+        fi
+        printf '%s\n' "$line" >> "$marker"
+    done < "$zshrc"
+    if [ "$found" -eq 0 ]; then
+        printf '\nplugins=(%s)\n' "$desired" >> "$marker"
+    fi
+    mv "$marker" "$zshrc"
+}
+
 function install_zsh() {
-    if [ ! -d "$HOME/.oh-my-zsh" ]; then
-        install_test git && install_test curl && install_test zsh && install_test vim
-        if [ $? != 0 ]; then return; fi
-        curl https://gitee.com/mirrors/oh-my-zsh/raw/master/tools/install.sh -o $tmp_dir/install-3cr4.sh -H 'User-Agent: Chrome' && \
-        sed -ie 's/REPO=${REPO:-ohmyzsh\/ohmyzsh}/REPO=${REPO:-mirrors\/oh-my-zsh}/g' $tmp_dir/install-3cr4.sh && \
-        sed -ie 's/REMOTE=${REMOTE:-https:\/\/github.com\/${REPO}.git}/REMOTE=${REMOTE:-https:\/\/gitee.com\/${REPO}.git}/g' $tmp_dir/install-3cr4.sh && \
-        chmod +x $tmp_dir/install-3cr4.sh && \
-        $tmp_dir/install-3cr4.sh && \
-        cd ~/.oh-my-zsh
-        if [ $? != 0 ]; then
-            color_red "oh-my-zsh安装失败！"
+    local zshrc="$HOME/.zshrc"
+    local omz_dir="$HOME/.oh-my-zsh"
+    local plugin_dir="$omz_dir/custom/plugins/zsh-autosuggestions"
+    local archive_file="$tmp_dir/zsh-autosuggestions.tar.gz"
+    local theme_name="daveverwer"
+    local plugins_desired="git z sudo"
+    local repo_url
+    local zsh_path
+    local omz_installed=0
+    local plugin_installed=0
+    local backup
+
+    if ! { install_test git && install_test curl && install_test zsh && install_test vim; }; then
+        color_red "依赖安装失败，已中止。"
+        return 1
+    fi
+
+    zsh_path=$(command -v zsh)
+
+    if [ -d "$omz_dir" ] && [ ! -f "$omz_dir/oh-my-zsh.sh" ]; then
+        color_yellow "检测到不完整的 oh-my-zsh 目录，正在重新安装..."
+        rm -rf "$omz_dir"
+    fi
+
+    if [ ! -d "$omz_dir" ]; then
+        color_yellow "正在安装 oh-my-zsh..."
+        for repo_url in \
+            "https://gitee.com/mirrors/oh-my-zsh.git" \
+            "https://github.com/ohmyzsh/ohmyzsh.git"; do
+            rm -rf "$omz_dir"
+            if GIT_TERMINAL_PROMPT=0 git clone --depth=1 "$repo_url" "$omz_dir" &&
+                [ -f "$omz_dir/oh-my-zsh.sh" ]; then
+                omz_installed=1
+                break
+            fi
+            color_yellow "从 $repo_url 克隆 oh-my-zsh 失败，尝试下一个源..."
+        done
+        if [ "$omz_installed" != 1 ]; then
+            rm -rf "$omz_dir"
+            color_red "oh-my-zsh安装失败！请检查网络或代理后重试。"
             return 1
         fi
-        cd ~/.oh-my-zsh/custom/plugins/zsh-autosuggestions/
-        if [ $? != 0 ]; then
-            curl $tools_url/archive/zsh-autosuggestions.tar.gz -o $tmp_dir/zsh-autosuggestions.tar.gz &&
-                cd $tmp_dir && tar --no-same-owner -zxvf zsh-autosuggestions.tar.gz &&
-                mv zsh-autosuggestions ~/.oh-my-zsh/custom/plugins/
-        fi
-        color_green "正在更换主题为 daveverwer"
-        sed -ie 's/^ZSH_THEME="robbyrussell"/ZSH_THEME="daveverwer"/g' ~/.zshrc
 
-        #color_green "正在优化历史记录"
-        #echo -e "HISTFILE=\"\$HOME/.zsh_history\"\nHISTSIZE=10000000\nSAVEHIST=10000000" >> ~/.zshrc
+        if [ -f "$zshrc" ] || [ -L "$zshrc" ]; then
+            backup="$zshrc.pre-oh-my-zsh"
+            if [ -e "$backup" ]; then
+                backup="$backup.$(date +%Y%m%d%H%M%S)"
+            fi
+            if ! mv "$zshrc" "$backup"; then
+                color_red "备份 $zshrc 失败，已中止。"
+                return 1
+            fi
+            color_yellow "已备份原 .zshrc 到 $backup"
+        fi
+    fi
+
+    if [ ! -f "$zshrc" ]; then
+        if [ -f "$omz_dir/templates/zshrc.zsh-template" ]; then
+            if ! cp "$omz_dir/templates/zshrc.zsh-template" "$zshrc"; then
+                color_red "创建 .zshrc 失败！"
+                return 1
+            fi
+        else
+            cat > "$zshrc" <<'EOF'
+export ZSH="$HOME/.oh-my-zsh"
+ZSH_THEME="robbyrussell"
+plugins=(git)
+source $ZSH/oh-my-zsh.sh
+EOF
+        fi
+    fi
+
+    if ! grep -q 'oh-my-zsh\.sh' "$zshrc"; then
+        printf '\nexport ZSH="$HOME/.oh-my-zsh"\nsource $ZSH/oh-my-zsh.sh\n' >> "$zshrc"
+    fi
+
+    color_yellow "正在安装 zsh-autosuggestions..."
+    if [ ! -f "$plugin_dir/zsh-autosuggestions.zsh" ]; then
+        mkdir -p "$omz_dir/custom/plugins"
+        for repo_url in \
+            "https://github.com/zsh-users/zsh-autosuggestions.git" \
+            "https://gitee.com/mirrors/zsh-autosuggestions.git"; do
+            rm -rf "$plugin_dir"
+            if GIT_TERMINAL_PROMPT=0 git clone --depth=1 "$repo_url" "$plugin_dir" &&
+                [ -f "$plugin_dir/zsh-autosuggestions.zsh" ]; then
+                plugin_installed=1
+                break
+            fi
+            color_yellow "从 $repo_url 克隆 zsh-autosuggestions 失败，尝试下一个源..."
+        done
+        if [ "$plugin_installed" != 1 ]; then
+            rm -rf "$plugin_dir"
+            if curl -fsSL "$tools_url/archive/zsh-autosuggestions.tar.gz" -o "$archive_file" &&
+                tar --no-same-owner -zxf "$archive_file" -C "$omz_dir/custom/plugins"; then
+                color_yellow "已使用内置离线包安装 zsh-autosuggestions。"
+            else
+                color_yellow "zsh-autosuggestions 下载失败，已跳过（不影响主题）。"
+            fi
+        fi
+    fi
+
+    if [ -f "$plugin_dir/zsh-autosuggestions.zsh" ]; then
+        plugins_desired="$plugins_desired zsh-autosuggestions"
+    fi
+
+    color_green "正在更换主题为 $theme_name"
+    if grep -qE '^[[:space:]]*ZSH_THEME=' "$zshrc"; then
+        if ! { sed -E "s|^[[:space:]]*ZSH_THEME=.*|ZSH_THEME=\"$theme_name\"|" "$zshrc" > "$zshrc.env_starter_tmp" &&
+            mv "$zshrc.env_starter_tmp" "$zshrc"; }; then
+            color_red "修改 .zshrc 主题失败！"
+            return 1
+        fi
+    else
+        printf '\nZSH_THEME="%s"\n' "$theme_name" >> "$zshrc"
     fi
 
     color_green "正在启用扩展..."
-    if [ "$(sed -n '/^plugins=(git)/p' ~/.zshrc)" = "" ]; then
-        echo -n $(color_yellow "你已经修改过 .zshrc 的插件了，请手动添加 z sudo！(Press y to open vim or ENTER to continue)")
-        read ys
-        if [ "$ys" = "y" ]; then
-            vim ~/.zshrc "+/^plugins"
-        fi
-    else
-        sed -ie 's/plugins=(git)/plugins=(git z sudo)/g' ~/.zshrc
+    if ! ensure_omz_plugins "$zshrc" "$plugins_desired"; then
+        color_red "修改 .zshrc 插件列表失败！"
+        return 1
     fi
-    color_green "zsh和oh-my-zsh已安装！"
-    cd $re
+
+    if [ "$SHELL" != "$zsh_path" ]; then
+        if [ "$(id -u)" -eq 0 ]; then
+            chsh -s "$zsh_path" "$(id -un)" ||
+                color_yellow "默认 shell 切换失败，请手动执行：chsh -s $zsh_path"
+        elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+            sudo chsh -s "$zsh_path" "$(id -un)" ||
+                color_yellow "默认 shell 切换失败，请手动执行：sudo chsh -s $zsh_path $(id -un)"
+        elif command -v chsh >/dev/null 2>&1 && [ -t 0 ]; then
+            chsh -s "$zsh_path" ||
+                color_yellow "默认 shell 切换失败，请手动执行：chsh -s $zsh_path"
+        else
+            color_yellow "当前默认 shell 仍是 $SHELL，请手动执行：chsh -s $zsh_path"
+        fi
+    fi
+
+    color_green "zsh、oh-my-zsh 和主题 $theme_name 已配置完成！"
+    return 0
 }
 
 function run_submenu() {
